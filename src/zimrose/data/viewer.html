@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{name}</title>
+<style>
+html,body{{margin:0;background:#1b1b1b;color:#ddd;font:15px/1.4 system-ui,sans-serif}}
+header{{padding:.5em .8em;display:flex;gap:1em;align-items:baseline;flex-wrap:wrap}}
+header a,header button{{color:#8ab4f8;background:none;border:0;font:inherit;cursor:pointer;padding:0}}
+img{{display:block;margin:0 auto;max-width:100%;height:auto;cursor:zoom-in}}
+img.full{{max-width:none;cursor:zoom-out}}
+</style></head><body>
+<header><button type="button" onclick="history.back()">&larr; Back</button>
+<span>{name}</span><button type="button" id="inv">Invert image</button>
+<a href="{img}">Original file</a></header>
+<img src="{img}" alt="{name}" onclick="this.classList.toggle('full')">
+<script>
+var im=document.querySelector('img');
+try{{if(/Android/.test(navigator.userAgent)&&/; wv\)/.test(navigator.userAgent)&&window.matchMedia('(prefers-color-scheme: dark)').matches)im.style.filter='invert(1)'}}catch(e){{}}
+document.getElementById('inv').onclick=function(){{im.style.filter=im.style.filter?'':'invert(1)'}};
+</script>
+</body></html>

@@ -1,0 +1,53 @@
+# thirdparty-block.yaml: crawl-time block rules for zimit / Browsertrix Crawler
+# Shipped with ZimRose (GPL-3.0-or-later); `zimrose prune rules` prints its path.
+#
+# Usage (Docker; mount the file and pass it with --config):
+#   docker run -v /path/to/output:/output -v /path/to/thirdparty-block.yaml:/cfg/thirdparty-block.yaml:ro \
+#     ghcr.io/openzim/zimit zimit --seeds https://wiki.example.org/ --name example \
+#     --config /cfg/thirdparty-block.yaml --blockAds 1 --keep
+#
+# Facts this file relies on (checked in browsertrix-crawler v1.14.1, the base of the current
+# zimit image: src/util/blockrules.ts, src/util/argParser.ts):
+# - `url` is compiled with `new RegExp(url)`: JavaScript syntax, no flags, so it is
+#   CASE-SENSITIVE and UNANCHORED, tested against the full request URL. Every rule
+#   below is therefore anchored to the host part: ^https?://(sub.)*HOST(:port)?/
+# - `type` defaults to "block". Do not use "allowOnly" here; it would block every
+#   URL that does NOT match.
+# - Rules only apply to page resources and iframe navigations. A rule matching a
+#   top-level page is ignored with a warning ("set --exclude to block full pages").
+# - Blocked requests are aborted, and nothing is written to the WARC unless --blockMessage
+#   is set. Do NOT set --blockMessage or --adBlockMessage: each blocked URL would
+#   then become a stub record and later a ZIM entry.
+# - --config is passed through by zimit to the crawler. Values given on the command
+#   line override the file, so do not also pass --blockRules on the command line.
+# - This file adds to, and does not replace, the zimit image's /etc/hosts blocklist
+#   (anudeepND adservers/CoinMiner/facebook) and --blockAds (StevenBlack hosts, exact
+#   host match). Both of those only match exact host names. The hosts below are mostly
+#   the ones those lists were found NOT to cover on 17 October 2026, plus the core
+#   analytics hosts as a belt-and-braces layer.
+#
+# Anything these rules miss can be dropped from the finished ZIM with
+# `zimrose prune entries --host HOST`, or from the WARCs with `zimrose prune warc`.
+
+blockRules:
+
+  # 1. Analytics and tag managers (third-party hosts)
+  - url: '^https?://([^/]*\.)?(google-analytics\.com|googletagmanager\.com|analytics\.google\.com|plausible\.io|clarity\.ms|static\.cloudflareinsights\.com|cloudflareinsights\.com|static\.hotjar\.com|script\.hotjar\.com|stats\.wp\.com|pixel\.wp\.com|analytics\.twitter\.com|matomo\.cloud|mc\.yandex\.ru|sb\.scorecardresearch\.com|quantserve\.com|cdn\.segment\.com|cdn\.heapanalytics\.com|js\.hs-scripts\.com|js\.hs-analytics\.net)(:\d+)?/'
+
+  # 2. Self-hosted / first-party-proxied trackers (any host, path signatures).
+  #    Narrow on purpose: GTM/gtag loaders with an ID, Matomo/Piwik trackers.
+  - url: '/(gtm\.js\?id=GTM-|gtag/js\?id=(G|UA|AW)-)'
+  - url: '/(matomo|piwik)\.(js|php)(\?|$)'
+
+  # 3. Ad networks not reliably covered by the host lists
+  - url: '^https?://([^/]*\.)?(googlesyndication\.com|doubleclick\.net|googleadservices\.com|amazon-adsystem\.com|adnxs\.com|taboola\.com|outbrain\.com|mediavine\.com|ezoic\.net|ezojs\.com|pubmatic\.com|rubiconproject\.com|criteo\.com|criteo\.net|adsafeprotected\.com|moatads\.com|nitropay\.com)(:\d+)?/'
+
+  # 4. Social widgets and comment embeds (not YouTube: its embeds can replay)
+  - url: '^https?://([^/]*\.)?(platform\.twitter\.com|assets\.pinterest\.com|addthis\.com|platform-api\.sharethis\.com|static\.addtoany\.com|disqus\.com)(:\d+)?/'
+  - url: '^https?://connect\.facebook\.net/'
+
+  # 5. Consent managers (CMPs).
+  #    CAUTION: some sites keep content hidden until the CMP script runs. Test each site
+  #    with and without this rule (render the WARC/ZIM, compare). Delete or comment out
+  #    the rule for sites that break; the copy pass then removes the banner instead.
+  - url: '^https?://([^/]*\.)?(cookielaw\.org|onetrust\.com|cookiebot\.com|consensu\.org|privacy-mgmt\.com|iubenda\.com|cookie-script\.com|usercentrics\.eu|consentframework\.com)(:\d+)?/'

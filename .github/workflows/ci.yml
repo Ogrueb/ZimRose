@@ -1,0 +1,139 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: ["3.12", "3.13", "3.14"]
+        include:
+          - os: windows-latest
+            python: "3.12"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -e ".[test]"
+      - name: Add Playwright and Chromium for the render tests
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
+        run: |
+          python -m pip install -e ".[test,render]"
+          python -m playwright install --with-deps --only-shell chromium
+      - run: zimrose --version
+      - run: python -m pytest -q -rs
+
+  docker:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v3
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=sha,format=short
+      - id: meta-render
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          flavor: |
+            suffix=-render,onlatest=true
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=sha,format=short
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: zimrose:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test
+        run: |
+          docker run --rm zimrose:ci zimrose --version
+          docker run --rm zimrose:ci oxipng --version
+          mkdir -p "$RUNNER_TEMP/w"
+          docker run --rm -v "$RUNNER_TEMP/w":/w zimrose:ci python -m zimrose.testing.synthzim /w/synthetic.zim
+          test -s "$RUNNER_TEMP/w/synthetic.zim"
+          docker run --rm -v "$RUNNER_TEMP/w":/w zimrose:ci zimrose graft viewer /w/synthetic.zim /w/viewer.zim
+          docker run --rm -v "$RUNNER_TEMP/w":/w zimrose:ci zimrose inspect changes /w/synthetic.zim /w/viewer.zim
+          docker run --rm -v "$RUNNER_TEMP/w":/w zimrose:ci zimrose inspect links /w/viewer.zim
+          docker run --rm -v "$RUNNER_TEMP/w":/w zimrose:ci zimrose inspect leaks /w/viewer.zim --live-host wiki.example.org
+          docker run --rm -v "$RUNNER_TEMP/w":/w zimrose:ci zimrose graft widgets /w/viewer.zim /w/widgets.zim
+          docker run --rm -v "$RUNNER_TEMP/w":/w zimrose:ci zimrose prune png /w/widgets.zim /w/png.zim
+          docker run --rm -v "$RUNNER_TEMP/w":/w zimrose:ci zimrose inspect changes /w/widgets.zim /w/png.zim
+          docker run --rm -v "$RUNNER_TEMP/w":/w zimrose:ci python -m zimrose.testing.synthzim --zimit /w/zimit.zim
+          docker run --rm -v "$RUNNER_TEMP/w":/w zimrose:ci zimrose brace main-page /w/zimit.zim /w/main.zim
+          docker run --rm -v "$RUNNER_TEMP/w":/w zimrose:ci zimrose prune entries /w/main.zim /w/trim.zim --host googletagmanager.com
+          docker run --rm -v "$RUNNER_TEMP/w":/w zimrose:ci zimrose inspect changes /w/main.zim /w/trim.zim
+          docker run --rm zimrose:ci zimrose prune rules --show | grep -q blockRules
+          docker run --rm -v "$RUNNER_TEMP/w":/w zimrose:ci python -m zimrose.testing.synthzim --zimit --marker /w/zimit24.zim
+          docker run --rm -v "$RUNNER_TEMP/w":/w zimrose:ci zimrose brace main-page /w/zimit24.zim /w/main24.zim
+          docker run --rm -v "$RUNNER_TEMP/w":/w zimrose:ci zimrose proxy certs /w/certs wiki.example.org
+          test -s "$RUNNER_TEMP/w/certs/leaf.pem"
+      - name: Build the render image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: render
+          load: true
+          tags: zimrose:ci-render
+          cache-from: |
+            type=gha
+            type=gha,scope=render
+          cache-to: type=gha,mode=max,scope=render
+      - name: Smoke test the render image
+        run: |
+          docker run --rm -v "$RUNNER_TEMP/w":/w zimrose:ci-render zimrose inspect render /w/widgets.zim
+          docker run --rm -v "$RUNNER_TEMP/w":/w zimrose:ci-render zimrose inspect render /w/synthetic.zim --no-widgets
+      - name: Log in to the registry
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+      - name: Push the render image
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: render
+          push: true
+          tags: ${{ steps.meta-render.outputs.tags }}
+          labels: ${{ steps.meta-render.outputs.labels }}
+          cache-from: type=gha,scope=render

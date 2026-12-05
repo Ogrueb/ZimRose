@@ -1,0 +1,2 @@
+#title-tooltip{position:fixed;z-index:10000;max-width:320px;padding:6px 9px;background:#202122;color:#f8f9fa;border:1px solid #72777d;border-radius:3px;font:13px/1.35 sans-serif;box-shadow:0 2px 8px rgba(0,0,0,.4);pointer-events:none;opacity:0;visibility:hidden;transition:opacity .12s}
+#title-tooltip.on{opacity:1;visibility:visible}
