@@ -24,11 +24,22 @@ text) and reports:
     (``mwoffliner 2.1.1``, ``zimit 3.1.3, warc2zim 2.3.1``)
 ``db-name``
     with ``--db-name``: MediaWiki configuration (wgDBname, wgWikiID, cookie
-    prefix, module-store key) with any other value
+    prefix, module-store key) with any other value. Without it, the same
+    configuration holding MediaWiki's installer default ``my_wiki``, which no
+    live wiki is likely to use
 
 The generic rules need no list, so unknown leaks are caught too.
-``--ignore`` takes reviewed false positives: one rule, a TAB, then the exact
-matched text per line. Exit status 0 when clean, 1 when anything is found.
+``--ignore`` takes reviewed false positives: per line, the rule name (as the
+report prints it in brackets, not the entry path), a TAB, then the exact
+matched text. Blank lines and lines starting with ``#`` are skipped::
+
+    # rule<TAB>exact match (shown here with <TAB>; write a real TAB)
+    private-ip<TAB>192.168.1.1
+    bare-host<TAB>http://http
+    fs-path<TAB>C:\\Program
+
+Any other line stops the command with its line number. Exit status 0 when
+clean, 1 when anything is found.
 """
 
 from __future__ import annotations
@@ -39,7 +50,12 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from zimrose.zimio import iter_entries, open_archive
+from zimrose.zimio import ZimRoseError, iter_entries, open_archive
+
+RULES = ("private-ip", "local-host", "bare-host", "fs-path", "local-name", "canonical-host",
+         "scraper-nonneutral", "db-name")
+# MediaWiki's installer suggests this database name; a live wiki rarely keeps it
+INSTALLER_DB_NAMES = ("my_wiki",)
 
 TEXT_MIMES = ("text/", "application/javascript", "application/json", "application/xml",
               "image/svg+xml", "application/x-javascript", "application/xhtml+xml",
@@ -117,17 +133,13 @@ class Scanner:
                 self._hit("local-name", entry, field, text, m.start(), m.end())
         if field != "content":
             return
-        if self.db_name is not None and ("wg" in text or "ModuleStore" in text or "prefix" in text):
-            for m in DBNAME_RX.finditer(text):
-                if m.group(2) != self.db_name:
-                    self._hit("db-name", entry, field, text, m.start(), m.end())
-            for rx, g in ((COOKIE_RX, 2), (STORE_RX, 1)):
-                for m in rx.finditer(text):
-                    if m.group(g) != self.db_name:
-                        self._hit("db-name", entry, field, text, m.start(), m.end())
+        if "wg" in text or "ModuleStore" in text or "prefix" in text:
+            checks = [(DBNAME_RX, 2), (COOKIE_RX, 2), (STORE_RX, 1)]
             if "cookie" in entry.lower():
-                for m in COOKIEJS_RX.finditer(text):
-                    if m.group(1) != self.db_name:
+                checks.append((COOKIEJS_RX, 1))
+            for rx, g in checks:
+                for m in rx.finditer(text):
+                    if self._wrong_db_name(m.group(g)):
                         self._hit("db-name", entry, field, text, m.start(), m.end())
         if self.live:
             for cm in CANON_RX.finditer(text):
@@ -135,6 +147,11 @@ class Scanner:
                 host = re.match(r"https?://([^/:?#]+)", h.group(1) or "") if h else None
                 if not host or host.group(1).lower() not in self.live:
                     self._hit("canonical-host", entry, field, text, cm.start(), cm.end())
+
+    def _wrong_db_name(self, value: str) -> bool:
+        if self.db_name is not None:
+            return value != self.db_name
+        return value.lower() in INSTALLER_DB_NAMES
 
     def scan_entry(self, path, title, mimetype, redirect_to, content: bytes | None) -> None:
         self.scanned["entries"] += 1
@@ -189,11 +206,39 @@ def scan_zim(path, scanner: Scanner) -> dict:
 
 
 def load_ignore(path: str | Path | None) -> list[tuple[str, str]]:
+    """Read ``rule<TAB>exact match`` lines; any line that is not one stops with its number."""
     if not path:
         return []
-    return [tuple(line.rstrip("\n").split("\t", 1))
-            for line in Path(path).read_text(encoding="utf-8").splitlines(keepends=True)
-            if "\t" in line and not line.startswith("#")]
+    path = Path(path)
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        raise ZimRoseError(f"--ignore file not found: {path}") from None
+    except (OSError, UnicodeDecodeError) as e:
+        raise ZimRoseError(f"cannot read --ignore file {path}: {e}") from None
+    out, bad = [], []
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if "\t" not in line:
+            why = ("no TAB between the rule and the match (spaces do not count)"
+                   if " " in line.strip() else "no TAB and no matched text")
+        else:
+            rule, match = line.split("\t", 1)
+            if rule.strip() not in RULES:
+                why = (f"{rule!r} is not a rule name; the first field is the rule shown in "
+                       f"brackets in the report ({', '.join(RULES)}), not the entry path")
+            elif not match:
+                why = "nothing after the TAB: give the exact matched text"
+            else:
+                out.append((rule.strip(), match))
+                continue
+        bad.append(f"  line {n}: {why}: {line!r}")
+    if bad:
+        raise ZimRoseError(f"--ignore file {path} has lines that are not "
+                           "'rule<TAB>exact match':\n" + "\n".join(bad[:10])
+                           + (f"\n  ... and {len(bad) - 10} more" if len(bad) > 10 else ""))
+    return out
 
 
 def add_arguments(sp: argparse.ArgumentParser) -> None:
@@ -205,7 +250,8 @@ def add_arguments(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--live-host", action="append", default=[],
                     help="the live site's host; canonical links must point to it (repeatable)")
     sp.add_argument("--db-name", help="MediaWiki database name the configuration must show "
-                    "(for builds from a local copy of a wiki)")
+                    "(for builds from a local copy of a wiki); without it, only the installer "
+                    "default my_wiki is reported")
     sp.add_argument("--ignore", type=Path,
                     help="reviewed false positives: 'rule<TAB>exact match' per line")
     sp.add_argument("--report", type=Path, help="write the full result as JSON here")
@@ -215,8 +261,11 @@ def add_arguments(sp: argparse.ArgumentParser) -> None:
 def run(args: argparse.Namespace) -> int:
     names = list(args.name)
     if args.names_file:
-        names += [n.strip() for n in args.names_file.read_text(encoding="utf-8").splitlines()
-                  if n.strip() and not n.startswith("#")]
+        try:
+            lines = args.names_file.read_text(encoding="utf-8-sig").splitlines()
+        except FileNotFoundError:
+            raise ZimRoseError(f"--names-file not found: {args.names_file}") from None
+        names += [n.strip() for n in lines if n.strip() and not n.startswith("#")]
     s = Scanner(names, args.live_host, load_ignore(args.ignore), args.examples, args.db_name)
     res = scan_zim(args.zim, s)
     res["zim"] = str(args.zim)

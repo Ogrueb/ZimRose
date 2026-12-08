@@ -86,6 +86,7 @@ def test_prune_png(synth_zim, tmp_path, fake_oxipng):
     assert "_assets_/flat.png" in m.replaced
     assert "_assets_/moving.png" not in m.replaced
     assert m.notes["prune_png"]["apng_skipped"] == 1
+    assert not list(tmp_path.glob("*.part*")), "libzim work files left behind (F17)"
     assert compare(base, out, m).ok
     b = Archive(out)
     new = read(b, "_assets_/flat.png")

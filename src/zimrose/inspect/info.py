@@ -6,10 +6,11 @@ import argparse
 import json
 from collections import Counter
 
-from zimrose.zimio import iter_entries, main_path, metadata, open_archive
+from zimrose.progress import Progress, quiet
+from zimrose.zimio import iter_by_path, main_path, metadata, open_archive
 
 
-def info(zim, *, count_mimetypes: bool = True) -> dict:
+def info(zim, *, count_mimetypes: bool = True, progress: Progress | None = None) -> dict:
     a = open_archive(zim)
     meta = {k: v.decode("utf-8", "replace") for k, v in metadata(a).items()}
     out = {
@@ -30,13 +31,19 @@ def info(zim, *, count_mimetypes: bool = True) -> dict:
     }
     if count_mimetypes:
         mimes, redirects, tops = Counter(), 0, Counter()
-        for e in iter_entries(a):
+        prog = progress or quiet("counting")
+        prog.total, prog.unit = a.entry_count, "entries"
+        for n, e in enumerate(iter_by_path(a), 1):
+            if n % 1000 == 0:
+                prog.update(n)
             top = e.path.split("/", 1)[0] + "/" if "/" in e.path else "(root)"
             tops[top] += 1
             if e.is_redirect:
                 redirects += 1
             else:
                 mimes[e.get_item().mimetype] += 1
+        prog.update(a.entry_count)
+        prog.finish()
         out["redirects"] = redirects
         out["mimetypes"] = dict(mimes.most_common())
         out["top_folders"] = dict(tops.most_common(15))
@@ -48,10 +55,13 @@ def add_arguments(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--json", action="store_true", help="print as JSON")
     sp.add_argument("--quick", action="store_true",
                     help="skip the pass over every entry (no mimetype counts)")
+    sp.add_argument("--quiet", "-q", action="store_true",
+                    help="no progress lines on stderr during the pass over every entry")
 
 
 def run(args: argparse.Namespace) -> int:
-    d = info(args.zim, count_mimetypes=not args.quick)
+    d = info(args.zim, count_mimetypes=not args.quick,
+             progress=Progress("counting", every=-1 if args.quiet else 15.0))
     if args.json:
         print(json.dumps(d, indent=1, ensure_ascii=False))
         return 0

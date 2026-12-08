@@ -308,6 +308,77 @@ def build_zimit_zim(out: str | Path, marker: str = "") -> Path:
     return out
 
 
+ZIMIT_WIKI = "wiki.example.org"
+ZIMIT_CDN = "static.example.net"
+
+
+def zimit_wiki_images(marker: str = "") -> dict[str, str]:
+    """The image entry paths of :func:`build_zimit_wiki_zim`, by file name."""
+    m = marker
+    return {
+        # MediaWiki's thumbnail URL with a cache-busting query, on the wiki's host
+        "Rose.jpg": m + ZIMIT_WIKI + "/images/thumb/a/ab/Rose.jpg/220px-Rose.jpg?5f3e",
+        # a Fandom-style CDN URL: the file name, then a scaling recipe
+        "Rose_diagram.png": (m + ZIMIT_CDN + "/rosewiki/images/c/cd/Rose_diagram.png/revision/"
+                             "latest/scale-to-width-down/200?cb=20260101"),
+        # an unhashed upload path on the wiki's host
+        "Bud_union.gif": m + ZIMIT_WIKI + "/images/120px-Bud_union.gif",
+    }
+
+
+def build_zimit_wiki_zim(out: str | Path, marker: str = "-/", tags: str | None = None) -> Path:
+    """Write a zimit capture of a MediaWiki wiki and return its path.
+
+    Its images are :data:`IMAGES` at thumbnail size, on two hosts and in three
+    URL shapes (:func:`zimit_wiki_images`); one is inside a link to its file
+    page. The replay files under ``_zim_static/`` include an image that is
+    not an article image. ``tags`` sets the Tags metadata.
+    """
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.exists():
+        out.unlink()
+    from zimrose.zimio import relative_href
+
+    m = marker
+    imgs = zimit_wiki_images(m)
+    page = m + ZIMIT_WIKI + "/wiki/Rose"
+    main = m + ZIMIT_WIKI + "/wiki/Main_Page"
+
+    def img(name: str, here: str) -> str:
+        (fw, fh), tw = IMAGES[name]
+        th = round(fh * tw / fw)
+        src = relative_href(here, imgs[name])
+        return (f"<img src=\"{src}\" width=\"{tw}\" height=\"{th}\" alt=\"{name}\">")
+
+    bodies = {
+        main: ("Main Page", "<p>The <a href=\"Rose\">rose</a> wiki.</p>" + img("Rose.jpg", main)),
+        page: ("Rose", "<a href=\"File:Rose.jpg\" class=\"image\">" + img("Rose.jpg", page) + "</a>"
+               + img("Rose_diagram.png", page) + img("Bud_union.gif", page)
+               + f"<img src=\"{relative_href(page, '_zim_static/logo.png')}\" width=\"24\">"),
+    }
+    creator = Creator(str(out)).config_verbose(False).config_indexing(True, "eng")
+    with creator.set_mainpath(main) as c:
+        for path, (title, body) in bodies.items():
+            c.add_item(_Item(path, title, "text/html", _zimit_page(path, title, body, m), front=True))
+        for seed, (name, ((fw, fh), tw)) in enumerate(IMAGES.items()):
+            th = round(fh * tw / fw)
+            c.add_item(_Item(imgs[name], "", _mime(name), _encode(name, (tw, th), seed),
+                             compress=False))
+        c.add_item(_Item("_zim_static/wombat.js", "", "text/javascript", "/* replay */"))
+        c.add_item(_Item("_zim_static/logo.png", "", "image/png", _icon(), compress=False))
+        meta = {"Name": "rosewiki_en", "Title": "Rose wiki", "Creator": "Rose wiki",
+                "Publisher": "openZIM", "Date": "2026-12-04",
+                "Description": "A zimit-shaped capture of a wiki", "Language": "eng",
+                "Scraper": "warc2zim 2.4.0 + zimit 3.2.0"}
+        if tags is not None:
+            meta["Tags"] = tags
+        for key, value in meta.items():
+            c.add_metadata(key, value)
+        c.add_metadata("Illustration_48x48@1", _icon(), "image/png")
+    return out
+
+
 def _icon() -> bytes:
     b = io.BytesIO()
     _picture((48, 48), 2).save(b, "PNG")

@@ -33,20 +33,26 @@ adding a net that retains data from interrupted scrapes.
 | Command | What it does | Release |
 |---|---|---|
 | `hydrate images` | Fetches larger originals of thumbnailed images | 0.1 |
-| `hydrate warc-images` | Adds images recovered from WARC files | 0.2 |
+| `hydrate warc` | Adds files of any type recovered from WARC files (`warc-images`: images only) | 0.4 (0.2) |
+| `hydrate media` | Puts audio and video players back and fetches linked media and PDF files | 0.4 |
 | `graft viewer` | Adds the full-size image viewer page and links images to it | 0.1 |
 | `graft widgets` | Adds offline collapsibles, infobox tabs and sortable tables | 0.2 |
 | `graft tooltips` | Replaces native hover titles with script tooltips | 0.2 |
+| `graft footer` | Adds mwoffliner's per-article footer to zimit, local-copy and custom builds | 0.4 |
 | `prune png` | Recompresses still PNGs losslessly with oxipng | 0.2 |
 | `prune entries` | Drops entries matching given paths, patterns or hosts | 0.2 |
 | `prune rules` | Prints the bundled zimit block rules | 0.2 |
 | `prune warc` | Drops unwanted records from a WARC | 0.2 |
+| `prune chrome` | Strips a site's navigation, header and service footer, by a per-wiki selector file | 0.4 |
 | `brace main-page` | Moves a zimit main page off a query-string path | 0.2 |
 | `brace metadata` | Sets or corrects metadata values and icons | 0.1 |
+| `brace local-names` | Replaces a local wiki copy's host and names with the live wiki's | 0.4 |
 | `inspect changes` | Fails on any difference the manifest does not list | 0.1 |
 | `inspect links` | Checks that every internal reference resolves | 0.1 |
 | `inspect leaks` | Searches for local hosts, private IPs, paths and given names | 0.1 |
 | `inspect info`, `inspect find` | Metadata, counts, search, image use | 0.1 |
+| `inspect metadata` | Checks metadata against the openZIM conventions or a rules file of your own | 0.4 |
+| `inspect facsimile` | Checks every article has the footer and no site chrome is left | 0.4 |
 | `inspect gifs` | Predicts and confirms flattened animated GIFs | 0.2 |
 | `inspect render` | Loads pages in headless Chromium with the network cut off and exercises the widgets | 0.3 |
 | `proxy serve`, `proxy certs` | Caching, retrying proxy for interrupted mwoffliner runs | 0.3 |
@@ -74,6 +80,7 @@ zimrose brace metadata wiki-viewer.zim wiki-final.zim --set "Title=Example Wiki"
 zimrose inspect changes wiki-viewer.zim wiki-final.zim
 zimrose inspect links wiki-final.zim
 zimrose inspect leaks wiki-final.zim --live-host wiki.example.org
+zimrose inspect metadata wiki-final.zim --rules openzim --rules my-rules.yaml
 ```
 
 A zimit capture of a wiki takes other steps:
@@ -81,7 +88,8 @@ A zimit capture of a wiki takes other steps:
 ```sh
 zimrose prune entries site.zim site-trim.zim --host googletagmanager.com --dry-run
 zimrose prune entries site.zim site-trim.zim --host googletagmanager.com
-zimrose graft widgets site-trim.zim site-widgets.zim
+zimrose graft viewer site-trim.zim site-viewer.zim   # no options needed for zimit
+zimrose graft widgets site-viewer.zim site-widgets.zim
 zimrose graft tooltips site-widgets.zim site-tips.zim
 zimrose prune png site-tips.zim site-final.zim
 zimrose inspect render site-final.zim --sample 200   # needs the render extra or the -render image
@@ -153,6 +161,22 @@ ZIMs of both shapes.
 both modes, followed by `graft viewer`, `inspect changes`, `links` and
 `leaks`.
 
+`hydrate media` was run on a 20-page UESP capture made with mwoffliner 2.1.1
+`--format novid` through `zimrose proxy`: all 394 empty players were put back
+and 393 played in headless Chromium with the network blocked. The one that
+didn't is an HEVC video with no WebM transcode on the wiki.
+
+Before 0.4.0 the toolkit was run on full-size captures: `hydrate images` and
+`graft viewer` on a 7.3 GB, 378,000-entry mwoffliner ZIM of the Old School
+RuneScape Wiki, then `inspect changes` and `links` on the 18 GB result;
+`hydrate media` on the UESP maxi ZIM, putting back 3,530 of its 3,534 empty
+players; a full mwoffliner run through `zimrose proxy`, stopped and resumed;
+`brace local-names` on a capture of a local wiki copy; and the facsimile
+pass (`prune chrome`, `graft footer`, `inspect facsimile`) on a zimit
+capture of a Wikidot wiki. The results were read in Kiwix desktop, Kiwix JS
+and headless Chromium. On native Windows, `inspect render` works with
+Playwright's headless shell (`--chromium`).
+
 python-libzim 4.1 keeps the GIL in `add_illustration_info` while libzim
 waits for its writer threads, which can hang a large write. ZimRose writes
 illustrations through `add_metadata` instead, which releases it; code that
@@ -166,6 +190,17 @@ pip install -e ".[test]"
 pytest
 python -m zimrose.testing.synthzim /tmp/synthetic.zim   # the test ZIM, on its own
 ```
+
+## Roadmap
+
+- **Reader-compatibility conversions for unsupported codecs.** `hydrate
+  media` stores the wiki's files unmodified. A video that only exists in a
+  codec Kiwix readers can't play (HEVC, for example) stays unplayable
+  offline. An opt-in step could add a converted copy (WebM, made with
+  ffmpeg) as an extra source next to the original, recorded in the manifest
+  as a ZimRose addition. The same could apply to audio such as MIDI with no
+  transcode on the wiki.
+- The experimental grafts `next-shim` and `zimit-pages`.
 
 ## Releases
 

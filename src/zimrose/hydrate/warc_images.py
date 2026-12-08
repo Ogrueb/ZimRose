@@ -1,5 +1,9 @@
 """``zimrose hydrate warc-images``: add images recovered from WARC files.
 
+The reading and the pass here also serve ``zimrose hydrate warc``, which
+recovers any file type (audio, video, PDF, fonts...); ``warc-images`` is that
+command limited to ``image/`` types, kept under its 0.2 name.
+
 For a ZIM built from a crawl (zimit/warc2zim, or a copy made from WARCs) that
 is missing images the crawl did fetch: say the conversion was run on part of
 the WARCs, or a WARC was damaged when the crawler stopped. Each WARC is read
@@ -7,8 +11,8 @@ leniently: a ``.warc.gz`` is read one gzip member at a time, and a damaged
 member is skipped by resynchronising on the next member, so one bad write
 does not lose the rest of the file.
 
-Kept are HTTP 200 responses with an ``image/`` content type whose payload is
-complete (the length matches; chunked and gzip transfer encodings are
+Kept are HTTP 200 responses (or a 206 that holds the whole file) with an
+``image/`` content type whose payload is complete (the length matches; chunked and gzip transfer encodings are
 decoded). A revisit record reuses the payload of the response it points to.
 Each image goes to the path warc2zim gives a URL: the URL without its scheme
 and port (``www.example.org/images/a.png``, query kept). An entry that already
@@ -253,8 +257,35 @@ def warc_files(items) -> list[Path]:
     return out
 
 
-def harvest(files: list[Path], spool: Path, match: re.Pattern | None = None) -> Harvest:
-    """Image payloads found in ``files``, written to ``spool``."""
+IMAGES = ("image/",)
+MEDIA = ("image/", "audio/", "video/", "application/ogg", "application/pdf", "font/",
+         "application/font-woff", "application/x-font-woff")
+"""The default of ``hydrate warc``: files warc2zim stores as they are. Pages,
+style sheets and scripts are left out because warc2zim rewrites them for
+replay, and a raw copy from the WARC would not work in the ZIM."""
+
+
+def mime_wanted(ctype: str, mimes: tuple[str, ...] | None) -> bool:
+    """Whether ``ctype`` is one of ``mimes`` (prefixes such as ``audio/`` or whole
+    types such as ``application/pdf``); None means every type."""
+    if mimes is None:
+        return True
+    return any(ctype == m or (m.endswith("/") and ctype.startswith(m)) for m in mimes)
+
+
+_RANGE = re.compile(r"bytes\s+0-(\d+)/(\d+)", re.I)
+
+
+def whole_range(hdrs: dict) -> bool:
+    """A 206 answer that nonetheless holds the whole file (``bytes 0-N/N+1``), as
+    crawlers often record for audio and video."""
+    m = _RANGE.match(hdrs.get("content-range", "").strip())
+    return bool(m) and int(m.group(1)) + 1 == int(m.group(2))
+
+
+def harvest(files: list[Path], spool: Path, match: re.Pattern | None = None,
+            mimes: tuple[str, ...] | None = IMAGES) -> Harvest:
+    """Payloads of the wanted types found in ``files``, written to ``spool``."""
     h = Harvest()
     by_digest: dict[str, Found] = {}
     revisits: list[tuple[str, str]] = []
@@ -282,9 +313,9 @@ def harvest(files: list[Path], spool: Path, match: re.Pattern | None = None) -> 
             if status is None:
                 h.skipped["not an HTTP response"] += 1
                 continue
-            if not ctype.startswith("image/"):
+            if not mime_wanted(ctype, mimes):
                 continue
-            if status != 200:
+            if status != 200 and not (status == 206 and whole_range(hdrs)):
                 h.skipped[f"HTTP {status}"] += 1
                 continue
             data, why = decode_payload(hdrs, payload)
@@ -335,19 +366,22 @@ def referenced_paths(archive) -> set[str]:
     return out
 
 
-def hydrate_warc_images(base, out, warcs, *, match: str | None = None,
-                        referenced_only: bool = False, manifest=None, log=print) -> Manifest:
+def hydrate_warc(base, out, warcs, *, mimes: tuple[str, ...] | None = MEDIA,
+                 match: str | None = None, referenced_only: bool = False, manifest=None,
+                 note: str = "hydrate_warc", label: str = "warc", log=print) -> Manifest:
+    """Add the files of the wanted types that the WARCs hold and the ZIM lacks."""
     try:
         rx = re.compile(match) if match else None
     except re.error as e:
         raise ZimRoseError(f"bad regular expression {match!r}: {e}") from None
     files = warc_files(warcs)
     with tempfile.TemporaryDirectory(prefix="zimrose-warc-") as spool:
-        h = harvest(files, Path(spool), rx)
+        h = harvest(files, Path(spool), rx, mimes)
         p = CopyPass(base, out, manifest=manifest)
         refs = referenced_paths(p.archive) if referenced_only else None
         marker = zimit_marker(p.archive)
         st = Counter()
+        by_type = Counter()
         added_bytes = 0
         for uri, f in sorted(h.found.items()):
             path = zim_path_for_url(uri, marker)
@@ -359,20 +393,35 @@ def hydrate_warc_images(base, out, warcs, *, match: str | None = None,
                 continue
             p.add(path, f.file, f.mimetype, title="")
             st["added"] += 1
+            by_type[f.mimetype.split("/")[0]] += 1
             added_bytes += f.size
-        p.notes["hydrate_warc_images"] = {
+        if st["added"]:
+            p.mark_hydrated(pictures=bool(by_type["image"]), videos=bool(by_type["video"]))
+        p.notes[note] = {
+            "mime": list(mimes) if mimes is not None else "all",
             "warcs": len(files), "records": h.read.records,
             "damaged_gzip_members": h.read.damaged_members,
-            "skipped_bytes": h.read.skipped_bytes, "images_found": len(h.found),
-            "added_bytes": added_bytes, **dict(st),
+            "skipped_bytes": h.read.skipped_bytes, "files_found": len(h.found),
+            "added_bytes": added_bytes, "added_by_type": dict(by_type), **dict(st),
             "responses_skipped": dict(h.skipped)}
+        if note == "hydrate_warc_images":
+            p.notes[note]["images_found"] = len(h.found)
         m = p.run()
-    log(f"warc-images: {len(h.found)} images found in {len(files)} WARCs, "
+    what = "images" if mimes == IMAGES else "files"
+    log(f"{label}: {len(h.found)} {what} found in {len(files)} WARCs, "
         f"{st['added']} added, {st['already in the ZIM']} already in the ZIM"
         + (f", {st['not referenced']} not referenced" if referenced_only else "")
         + (f"; {h.read.damaged_members} damaged gzip members skipped"
            if h.read.damaged_members else ""))
     return m
+
+
+def hydrate_warc_images(base, out, warcs, *, match: str | None = None,
+                        referenced_only: bool = False, manifest=None, log=print) -> Manifest:
+    """``hydrate warc-images``: :func:`hydrate_warc` limited to images."""
+    return hydrate_warc(base, out, warcs, mimes=IMAGES, match=match,
+                        referenced_only=referenced_only, manifest=manifest,
+                        note="hydrate_warc_images", label="warc-images", log=log)
 
 
 def add_arguments(sp: argparse.ArgumentParser) -> None:
@@ -382,7 +431,7 @@ def add_arguments(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--manifest", help="where to write the manifest (default: OUT.manifest.json)")
     sp.add_argument("--match", metavar="REGEX", help="only URLs this regular expression finds")
     sp.add_argument("--referenced-only", action="store_true",
-                    help="add only images that a page or style sheet in the ZIM refers to")
+                    help="add only files that a page or style sheet in the ZIM refers to")
 
 
 def run(args: argparse.Namespace) -> int:

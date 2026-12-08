@@ -14,7 +14,8 @@ from zimrose.inspect.changes import compare
 from zimrose.inspect.links import walk
 from zimrose.testing import build_zimit_zim
 from zimrose.testing.synthzim import ZIMIT_MAIN, ZIMIT_MISSING_IMAGE
-from zimrose.zimio import REPLAY_MARKER, Manifest, main_path, read, strip_marker, zimit_marker
+from zimrose.zimio import (REPLAY_MARKER, Manifest, main_path, metadata_text, read, strip_marker,
+                           zimit_marker)
 
 
 @pytest.fixture(scope="module")
@@ -126,6 +127,55 @@ def test_hydrate_warc_images(zimit_zim, tmp_path):
     assert compare(zimit_zim, out2, m2).ok
     assert not walk(zimit_zim).ok  # the base lacks the image a page uses
     assert walk(out2).ok
+
+
+def _partial(uri, payload, ctype, rng):
+    rec = _record(uri, payload, ctype)
+    return rec.replace(b"HTTP/1.1 200 OK", b"HTTP/1.1 206 Partial Content", 1).replace(
+        b"Content-Type: " + ctype.encode(),
+        b"Content-Type: " + ctype.encode() + b"\r\nContent-Range: " + rng.encode(), 1)
+
+
+def _fix_length(rec):
+    head, _, rest = rec.partition(b"\r\n\r\n")
+    body = rest[:-4]
+    import re as _re
+    return _re.sub(rb"Content-Length: \d+", b"Content-Length: " + str(len(body)).encode(), head, count=1) \
+        + b"\r\n\r\n" + body + b"\r\n\r\n"
+
+
+def test_hydrate_warc_any_type(zimit_zim, tmp_path):
+    warcs = tmp_path / "w"
+    warcs.mkdir()
+    song, clip = b"OggS" + b"1" * 50, b"\x00\x00\x00\x18ftyp" + b"2" * 40
+    write_warc(warcs / "a.warc.gz", [
+        _record("https://www.example.org/media/song.ogg", song, "audio/ogg"),
+        _fix_length(_partial("https://www.example.org/media/clip.mp4", clip, "video/mp4",
+                             f"bytes 0-{len(clip) - 1}/{len(clip)}")),
+        _fix_length(_partial("https://www.example.org/media/cut.mp4", clip, "video/mp4",
+                             f"bytes 0-{len(clip) - 1}/{len(clip) * 3}")),
+        _record("https://www.example.org/docs/a.pdf", b"%PDF-1.4 x", "application/pdf"),
+        _record("https://www.example.org/app/page2.html", b"<p>a page</p>"),
+        _record("https://" + ZIMIT_MISSING_IMAGE, _png((1, 2, 3)), "image/png"),
+    ])
+    out = tmp_path / "any.zim"
+    assert main(["hydrate", "warc", str(zimit_zim), str(out), str(warcs)]) == 0
+    m = Manifest.load(Manifest.default_path(out))
+    assert sorted(m.added) == sorted(["www.example.org/media/song.ogg", "www.example.org/media/clip.mp4",
+                                      "www.example.org/docs/a.pdf", ZIMIT_MISSING_IMAGE])
+    n = m.notes["hydrate_warc"]
+    assert n["added_by_type"] == {"audio": 1, "video": 1, "application": 1, "image": 1}
+    assert n["responses_skipped"] == {"HTTP 206": 1}
+    assert read(Archive(out), "www.example.org/media/song.ogg") == song
+    assert metadata_text(Archive(out), "Scraper").startswith("zimit (synthetic) + zimrose ")
+    assert m.metadata_edited == ["Scraper"]  # no Tags in this ZIM: none added
+    assert compare(zimit_zim, out, m).ok
+
+    out2 = tmp_path / "audio.zim"
+    assert main(["hydrate", "warc", str(zimit_zim), str(out2), str(warcs), "--mime", "audio/,application/pdf"]) == 0
+    assert sorted(Manifest.load(Manifest.default_path(out2)).added) == \
+        ["www.example.org/docs/a.pdf", "www.example.org/media/song.ogg"]
+    assert main(["hydrate", "warc", str(zimit_zim), str(tmp_path / "x.zim"), str(warcs), "--mime", "audio"]) == 2
 
 
 # --------------------------------------------------------------------------- warc2zim 2.4 layout

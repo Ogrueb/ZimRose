@@ -1,0 +1,12 @@
+# openZIM metadata conventions, as checked by `zimrose inspect metadata`.
+# Used when no --rules is given; name it as `--rules openzim` to run it
+# alongside a rules file of your own. Limits count characters, the way
+# python-scraperlib counts graphemes (combining marks are not counted).
+required: [Name, Title, Language, Creator, Publisher, Date, Description, Illustration_48x48@1]
+Title:           {max: 30, warn: true}   # a recommendation, not a requirement
+Description:     {max: 80}
+LongDescription: {max: 4000, differs_from: Description}
+Language:        {pattern: '^[a-z]{3}(,[a-z]{3})*$'}
+Date:            {pattern: '^\d{4}-\d{2}-\d{2}$'}
+Name:            {pattern: '^[^\s/\\]+$'}
+illustration:    {valid: true}

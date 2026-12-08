@@ -33,6 +33,15 @@ Which images are linked:
   narrower than `--min-display-width` pixels (icons), and images whose
   original is narrower than `--min-width` are left alone.
 
+Which images: in an mwoffliner ZIM, those under `_assets_/`. In a zimit
+capture, images on every captured host, in either warc2zim layout, and
+none of the ZIM's own files (paths starting with `_`, such as
+`_zim_static/`). `--prefix` narrows this and can be repeated; a zimit value
+such as `--prefix -/static.example.net/` works with or without `=`.
+`--exclude` leaves out paths matching a regular expression. Originals that
+`hydrate images --mode full` added are found by file name in both cases,
+including names inside MediaWiki thumbnail and Fandom image URLs.
+
 Pages are the HTML entries whose path matches `--pages` (default: not
 starting with `_`). Running the command on its own output refreshes the
 viewer pages from the current template and links nothing twice, so it is
@@ -90,3 +99,52 @@ run it first, because a ZIM without titled elements does not need the graft.
 styles `#title-tooltip` and `#title-tooltip.on`. Running the command again
 refreshes both files (so it is also how to change the theme) and tags no
 page twice.
+
+## graft footer
+
+```sh
+zimrose graft footer BASE.zim OUT.zim (--licence NAME [--licence-url URL] | --unknown-licence) \
+  [--wiki-name NAME] [--live-url TEMPLATE] [--scheme https|http] [--wording article|page] \
+  [--pages REGEX [--non-front]] [--all-hosts] [--exclude REGEX ...] [--into SELECTOR] \
+  [--refresh]
+```
+
+Adds mwoffliner's per-article footer to a ZIM mwoffliner did not write:
+
+> This article is issued from [Wiki name](https://live/page). The text is
+> licensed by [licence](https://licence/url). Additional terms may apply for
+> the media files.
+
+The link goes to the article's own page on the live wiki. In a zimit ZIM that
+is the captured URL itself (the entry path without the `-/` replay marker,
+after `https://`). For other ZIMs give `--live-url`, a template with
+`{path}` (the entry path) or `{title}` (the title, spaces as underscores,
+percent-encoded the way MediaWiki does it), or a plain prefix:
+`--live-url https://wiki.example.org/wiki/`.
+
+The licence is required, since the footer must state what the live wiki
+declares and nothing else: take it from the wiki's copyright page or the
+API's `rightsinfo`. For a wiki that declares none, `--unknown-licence`
+writes mwoffliner's "an unknown license". The link text is the ZIM's Title
+metadata unless `--wiki-name` says otherwise.
+
+`--wording article` (the default) is mwoffliner 1.x's sentence above;
+`--wording page` is mwoffliner 2.x's ("This page is issued from ... The text
+is available under ... unless otherwise noted.").
+
+Articles are the front articles that are HTML. In a zimit capture only
+those on the main page's host count: the title index also lists documents a
+page framed or embedded from other hosts (html-box iframes, sign-in relays,
+video players), and those get no footer (`--all-hosts` takes them too; the
+run says how many it left alone). `--pages` narrows the front articles to
+the paths a regular expression matches, in place of the host test, and
+`--non-front` lets it also match HTML entries outside the title index.
+`--exclude` drops paths from any of these. The footer goes
+before `</body>`, or at the end of the first element `--into` matches
+(`--into "#mw-content-text"` is where mwoffliner puts it). It is styled
+inline like mwoffliner's, so no file is added. A page that already has a
+footer is counted and left alone; `--refresh` replaces it.
+
+The helpers are importable for other passes: `zimrose.footer.footer_html`,
+`find_footer`, `footer_link`, `set_footer_link` and `replace_footer`.
+

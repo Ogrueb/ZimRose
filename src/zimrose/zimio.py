@@ -30,16 +30,20 @@ The base is opened read-only and never written.
 from __future__ import annotations
 
 import contextlib
+import gc
 import json
 import os
+import re
+import shutil
 import sys
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Union
 
 from libzim.reader import Archive
-from libzim.writer import Creator, Hint, Item, StringProvider
+from libzim.writer import Creator, FileProvider, Hint, Item, StringProvider
 
 from zimrose import __version__
 
@@ -81,6 +85,22 @@ def iter_entries(archive: Archive) -> Iterator:
     fast = getattr(archive, "iter_efficient", None)
     if fast is not None:
         yield from fast()
+    else:  # pragma: no cover - python-libzim before 4
+        for i in range(archive.entry_count):
+            yield _entry_by_id(archive, i)
+
+
+def iter_by_path(archive: Archive) -> Iterator:
+    """Every entry in path order, which is the order the directory is stored in.
+
+    Better than :func:`iter_entries` for a pass that reads no content (paths,
+    mimetypes): libzim builds the cluster order by reading every directory
+    entry first, then reads them all again out of order, which costs a lot
+    where file reads are slow (a Docker bind mount, a network drive).
+    """
+    by_path = getattr(archive, "iter_by_path", None)
+    if by_path is not None:
+        yield from by_path()
     else:  # pragma: no cover - python-libzim before 4
         for i in range(archive.entry_count):
             yield _entry_by_id(archive, i)
@@ -139,6 +159,27 @@ def strip_marker(path: str) -> str:
     return path[len(REPLAY_MARKER):] if path.startswith(REPLAY_MARKER) else path
 
 
+def is_zimit(archive: Archive) -> bool:
+    """Whether the ZIM is a zimit (warc2zim) capture: it carries the replay
+    script, or its Scraper names zimit or warc2zim."""
+    if archive.has_entry_by_path("_zim_static/wombat.js"):
+        return True
+    s = metadata_text(archive, "Scraper").lower()
+    return "zimit" in s or "warc2zim" in s
+
+
+def image_scope(archive: Archive) -> tuple[str, str | None]:
+    """Where article images live: ``(path prefix, exclude regex or None)``.
+
+    mwoffliner keeps them under ``_assets_/``. A zimit capture keeps them at
+    their URL's path on any host, after the replay marker; paths starting with
+    ``_`` are ZIM-side files (replay scripts, ZimRose additions), not captures.
+    """
+    if is_zimit(archive):
+        return zimit_marker(archive), r"^_"
+    return "_assets_/", None
+
+
 def metadata(archive: Archive) -> dict[str, bytes]:
     """All metadata values, illustrations excluded."""
     return {k: bytes(archive.get_metadata(k)) for k in archive.metadata_keys
@@ -155,6 +196,26 @@ def language(archive: Archive) -> str:
     """The first ISO 639-3 code of the Language metadata, or ``eng``."""
     code = metadata_text(archive, "Language").split(",")[0].strip()
     return code or "eng"
+
+
+def tag_yes(tags: str, name: str) -> str:
+    """``Tags`` with ``_<name>:no`` turned to ``_<name>:yes``; otherwise unchanged.
+
+    An absent tag already means yes in the openZIM conventions, so it is not added.
+    """
+    parts = tags.split(";")
+    want = f"_{name}:no"
+    return ";".join(f"_{name}:yes" if p.strip() == want else p for p in parts)
+
+
+def scraper_with_zimrose(scraper: str) -> str:
+    """``Scraper`` with ZimRose appended (``mwoffliner 1.14.0 + zimrose 0.4.0``),
+    the way zimit appends itself to warc2zim. An earlier ZimRose version is replaced."""
+    me = f"zimrose {__version__}"
+    rx = re.compile(r"\bzimrose(?:[ /]v?\d[\w.+-]*)?", re.I)
+    if rx.search(scraper):
+        return rx.sub(me, scraper, count=1)
+    return f"{scraper.strip()} + {me}" if scraper.strip() else me
 
 
 def read(archive: Archive, path: str) -> bytes:
@@ -274,7 +335,11 @@ class _Out(Item):
     def get_mimetype(self) -> str:
         return self._m
 
-    def get_contentprovider(self) -> StringProvider:
+    def get_contentprovider(self) -> StringProvider | FileProvider:
+        if isinstance(self._c, os.PathLike):
+            # libzim reads the file itself, in pieces, when it writes the
+            # cluster: large originals never sit in memory as bytes
+            return FileProvider(os.fspath(self._c))
         return StringProvider(_materialise(self._c))
 
     def get_hints(self) -> dict:
@@ -291,6 +356,16 @@ def _materialise(c: Content) -> bytes:
     if callable(c):
         return c()
     raise TypeError(f"unsupported content type {type(c).__name__}")
+
+
+def _same_content(c: bytes | os.PathLike, item) -> bool:
+    """Whether ``c`` equals a base item's content, without loading a file
+    whose size already differs."""
+    if isinstance(c, os.PathLike):
+        if Path(c).stat().st_size != item.size:
+            return False
+        c = Path(c).read_bytes()
+    return c == bytes(item.content)
 
 
 def _size_hint(c: Content) -> int:
@@ -323,6 +398,47 @@ def _quiet_stdout():
         os.close(saved)
 
 
+# What libzim's Creator leaves next to the file it writes when it cannot
+# remove it: the cluster temp file and the Xapian index work folders. On Linux
+# libzim removes them itself; on Windows its removal can fail while Xapian
+# still holds files open, and libzim ignores the failure (F17).
+_CREATOR_LEFTOVERS = ("{}.tmp", "{}_fulltext.idx.tmp", "{}_title.idx.tmp",
+                      "{}_fulltext.idx", "{}_title.idx")
+
+
+def creator_leftovers(target: str | os.PathLike) -> list[Path]:
+    """The work files and folders libzim's Creator makes for ``target``."""
+    t = Path(target)
+    return [t.with_name(f.format(t.name)) for f in _CREATOR_LEFTOVERS]
+
+
+def remove_creator_leftovers(target: str | os.PathLike, *, attempts: int = 5,
+                             delay: float = 0.2) -> list[Path]:
+    """Remove what libzim left for ``target``; return what could not be removed.
+
+    Windows keeps a file locked for a moment after its last handle closes
+    (and virus scanners open new ones), so each removal is retried.
+    """
+    left = []
+    for p in creator_leftovers(target):
+        for i in range(attempts):
+            try:
+                if p.is_dir() and not p.is_symlink():
+                    shutil.rmtree(p)
+                elif p.exists() or p.is_symlink():
+                    p.unlink()
+                break
+            except FileNotFoundError:
+                break
+            except OSError:
+                if i + 1 < attempts:
+                    gc.collect()
+                    time.sleep(delay * (i + 1))
+        if p.exists() or p.is_symlink():
+            left.append(p)
+    return left
+
+
 def check_windows_write(estimate: int) -> None:
     """Refuse a write that libzim would corrupt on Windows."""
     if sys.platform != "win32" or estimate <= WINDOWS_WRITE_LIMIT:
@@ -334,6 +450,16 @@ def check_windows_write(estimate: int) -> None:
         "ZIMs over 2 GiB that do not open again, so ZimRose refuses this write here. "
         "Run the command in the Docker image instead: "
         "docker run --rm -v <folder>:/w ghcr.io/ogrueb/zimrose zimrose ...")
+
+
+def _cleanup_creator(target: Path) -> None:
+    # libzim closes the index databases only when the Creator is freed: the
+    # caller drops its references before calling this.
+    gc.collect()
+    left = remove_creator_leftovers(target)
+    if left:
+        print("zimrose: could not remove libzim work files: "
+              + ", ".join(str(p) for p in left), file=sys.stderr)
 
 
 class CopyPass:
@@ -434,6 +560,28 @@ class CopyPass:
                          scale: float = 1.0) -> None:
         self._illustrations[(width, height or width, float(scale))] = png
 
+    def mark_hydrated(self, *, pictures: bool = False, videos: bool = False) -> None:
+        """Record in the metadata that this pass added content: ZimRose is
+        appended to ``Scraper``, and ``Tags`` says ``_pictures:yes`` or
+        ``_videos:yes`` where it said no and this pass added pictures or videos."""
+        a = self.archive
+
+        def current(key: str) -> str:
+            if key in self._meta_set:
+                return self._meta_set[key][0].decode("utf-8", "replace")
+            return metadata_text(a, key)
+
+        self.set_metadata("Scraper", scraper_with_zimrose(current("Scraper")))
+        if "Tags" in a.metadata_keys or "Tags" in self._meta_set:
+            tags = current("Tags")
+            new = tags
+            if pictures:
+                new = tag_yes(new, "pictures")
+            if videos:
+                new = tag_yes(new, "videos")
+            if new != tags:
+                self.set_metadata("Tags", new)
+
     def set_main_path(self, path: str) -> None:
         self._main = path
 
@@ -472,6 +620,7 @@ class CopyPass:
         tmp = self.out.with_name(self.out.name + ".part")
         if tmp.exists():
             tmp.unlink()
+        remove_creator_leftovers(tmp)  # from an earlier run that was cut off
         creator = Creator(str(tmp)).config_verbose(False).config_indexing(
             a.has_fulltext_index, language(a))
         if new_main:
@@ -500,12 +649,14 @@ class CopyPass:
                 front = path in self._front
                 ch = self._changes.get(path)
                 if ch is not None:
-                    content = _materialise(ch.content)
+                    # a file stays a file: libzim streams it (see _Out)
+                    content = ch.content if isinstance(ch.content, os.PathLike) \
+                        else _materialise(ch.content)
                     mime = ch.mimetype or it.mimetype
                     title = ch.title if ch.title is not None else e.title
                     new_front = front if ch.front is None else ch.front
                     added_front += int(new_front) - int(front)
-                    if (content != bytes(it.content) or mime != it.mimetype
+                    if (not _same_content(content, it) or mime != it.mimetype
                             or title != e.title or new_front != front):
                         m.replaced.append(path)
                     c.add_item(_Out(path, title, mime, content, new_front))
@@ -558,7 +709,11 @@ class CopyPass:
                 pass
             if tmp.exists():
                 tmp.unlink()
+            creator = c = None
+            _cleanup_creator(tmp)
             raise
+        creator = c = None
+        _cleanup_creator(tmp)
         os.replace(tmp, self.out)
         m.added_articles = added_front
         m.notes.update(self.notes)

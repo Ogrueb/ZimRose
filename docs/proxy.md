@@ -69,11 +69,12 @@ docker run --network capnet --add-host wiki.example.org:$IP -v "$PWD/certs":/cer
 The proxy resolves the wiki normally and reaches the real site; only the
 mwoffliner container is pointed at the proxy.
 
-As of 0.3 the proxy has been tested against a real wiki over HTTPS with
-curl and by its test suite, but a full mwoffliner run through it has not
-been tested yet. Reports of how it goes are welcome. If mwoffliner stops, check
-`docker logs capcache` for an outage and run the same mwoffliner command
-again.
+As of 0.4 a full mwoffliner 2.1.1 run (about 500 pages and 2,600 files)
+has gone through the proxy. Stopped at 79% and with the proxy restarted, the
+rerun reused every cached answer and finished; a third run came wholly from
+the cache in under 4 minutes instead of 56, with identical content. If
+mwoffliner stops, check `docker logs capcache` for an outage and run the same
+mwoffliner command again.
 
 Keep the cache on a Docker volume or a Linux file system rather than a
 Windows bind mount; it holds the wiki's raw answers, images included, so

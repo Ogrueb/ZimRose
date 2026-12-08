@@ -8,3 +8,5 @@ Static files that ship inside the package.
   `zimrose graft tooltips`.
 - `thirdparty-block.yaml`: Browsertrix Crawler block rules for zimit;
   `zimrose prune rules` prints its path.
+- `metadata-openzim.yaml`: the openZIM metadata conventions, the default
+  rules of `zimrose inspect metadata` (`--rules openzim`).

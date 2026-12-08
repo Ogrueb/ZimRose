@@ -1,8 +1,10 @@
+import contextlib
 import json
 
 import pytest
 from libzim.reader import Archive
 
+from zimrose import zimio
 from zimrose.inspect.changes import compare
 from zimrose.zimio import (CopyPass, Manifest, ZimRoseError, copy, front_paths, read,
                            relative_href, resolve_href)
@@ -128,3 +130,112 @@ def test_relative_href_round_trip():
     href = relative_href(page, target)
     assert href == "../../../_assets_/h/A%252C.jpg"
     assert resolve_href(page, href) == target
+
+
+# -- libzim work files (F17: left behind by native Windows runs)
+
+def _plant_leftovers(target):
+    for p in zimio.creator_leftovers(target):
+        if p.name.endswith(".idx.tmp"):
+            p.mkdir(exist_ok=True)  # Windows libzim may have left it already
+            (p / "postlist.glass").write_bytes(b"x")
+    return zimio.creator_leftovers(target)
+
+
+def _only_outputs(folder, out):
+    assert sorted(p.name for p in folder.iterdir()) == sorted(
+        [out.name, Manifest.default_path(out).name])
+
+
+def test_stale_index_folders_from_earlier_run_removed(synth_zim, tmp_path):
+    folder = tmp_path / "o"
+    folder.mkdir()
+    out = folder / "copy.zim"
+    _plant_leftovers(folder / "copy.zim.part")
+    copy(synth_zim, out)
+    _only_outputs(folder, out)
+    assert Archive(out).has_fulltext_index
+
+
+def test_index_folders_libzim_could_not_remove(synth_zim, tmp_path, monkeypatch):
+    # On Windows libzim's own removal of its Xapian folders can fail and is
+    # ignored; stand in for that by planting them as the write finishes.
+    folder = tmp_path / "o"
+    folder.mkdir()
+    out = folder / "copy.zim"
+    real = zimio._quiet_stdout
+    planted = []
+
+    @contextlib.contextmanager
+    def finishing():
+        with real():
+            yield
+        if not planted:
+            planted.extend(_plant_leftovers(folder / "copy.zim.part"))
+
+    monkeypatch.setattr(zimio, "_quiet_stdout", finishing)
+    copy(synth_zim, out)
+    assert planted and any(p.name.endswith("_title.idx.tmp") for p in planted)
+    _only_outputs(folder, out)
+
+
+def test_failed_write_removes_index_folders(synth_zim, tmp_path, monkeypatch):
+    folder = tmp_path / "o"
+    folder.mkdir()
+    real = zimio._quiet_stdout
+
+    @contextlib.contextmanager
+    def finishing():
+        with real():
+            yield
+        _plant_leftovers(folder / "bad.zim.part")
+
+    monkeypatch.setattr(zimio, "_quiet_stdout", finishing)
+    p = CopyPass(synth_zim, folder / "bad.zim")
+    p.remove("Rose")
+    with pytest.raises(ZimRoseError, match="redirect Roses"):
+        p.run()
+    assert list(folder.iterdir()) == []
+
+
+def test_leftover_removal_retries_locked_folder(tmp_path, monkeypatch):
+    target = tmp_path / "x.zim.part"
+    _plant_leftovers(target)
+    real, calls = zimio.shutil.rmtree, []
+
+    def locked_once(path, *a, **kw):
+        calls.append(path)
+        if calls.count(path) == 1:
+            raise PermissionError(32, "being used by another process", str(path))
+        return real(path, *a, **kw)
+
+    monkeypatch.setattr(zimio.shutil, "rmtree", locked_once)
+    assert zimio.remove_creator_leftovers(target, delay=0) == []
+    assert list(tmp_path.iterdir()) == []
+    assert len(calls) == 4  # two folders, each tried twice
+
+
+def test_leftover_still_locked_is_reported(synth_zim, tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "o"
+    folder.mkdir()
+    out = folder / "copy.zim"
+    real = zimio._quiet_stdout
+
+    @contextlib.contextmanager
+    def finishing():
+        with real():
+            yield
+        _plant_leftovers(folder / "copy.zim.part")
+
+    monkeypatch.setattr(zimio, "_quiet_stdout", finishing)
+
+    def always_locked(path, *a, **kw):
+        raise PermissionError(32, "being used by another process", str(path))
+
+    monkeypatch.setattr(zimio.shutil, "rmtree", always_locked)
+    monkeypatch.setattr(zimio.time, "sleep", lambda s: None)
+    copy(synth_zim, out)  # the ZIM itself is still written
+    assert Archive(out).has_fulltext_index
+    err = capsys.readouterr().err
+    assert "could not remove libzim work files" in err
+    assert "copy.zim.part_fulltext.idx.tmp" in err

@@ -35,7 +35,8 @@ from dataclasses import dataclass, field
 from importlib import resources
 
 from zimrose.wiki import file_name_candidates
-from zimrose.zimio import CopyPass, EntryView, ZimRoseError, iter_entries, relative_href, resolve_href
+from zimrose.zimio import (CopyPass, EntryView, ZimRoseError, image_scope, iter_entries,
+                           relative_href, resolve_href)
 
 VIEWER = resources.files("zimrose").joinpath("data/viewer.html").read_text(encoding="utf-8")
 """The viewer page template, for ``str.format(name=..., img=...)``."""
@@ -73,7 +74,12 @@ class _Open:
 
 @dataclass
 class ViewerOptions:
-    prefix: str = "_assets_/"
+    prefix: str | tuple[str, ...] | None = None
+    """Image paths start with this, or one of these. None: found from the ZIM,
+    ``_assets_/`` for mwoffliner and every captured host for zimit."""
+    exclude: str | None = None
+    """Regular expression of image paths to leave out (with prefix None: ``^_``
+    for zimit)."""
     full_prefix: str = "_assets_/full/"
     viewer_prefix: str = "_viewer_/"
     file_link: str = r"(?:^|[/:])(?:File|Image):"
@@ -83,6 +89,28 @@ class ViewerOptions:
     drop_lazy: bool = False
     link_class: str = LINK_CLASS
     pages: str = r"^[^_]"
+
+    def prefixes(self) -> tuple[str, ...]:
+        if self.prefix is None:
+            return ("_assets_/",)
+        return (self.prefix,) if isinstance(self.prefix, str) else tuple(self.prefix)
+
+    def is_image_path(self, path: str) -> bool:
+        if not path.startswith(self.prefixes()):
+            return False
+        if path.startswith((self.full_prefix, self.viewer_prefix)):
+            return False
+        return not (self.exclude and re.search(self.exclude, path))
+
+    def for_archive(self, archive) -> ViewerOptions:
+        """These options with the image scope filled in from the ZIM when not given."""
+        import dataclasses
+
+        if self.prefix is not None:
+            return self
+        prefix, exclude = image_scope(archive)
+        return dataclasses.replace(self, prefix=prefix,
+                                   exclude=self.exclude if self.exclude is not None else exclude)
 
 
 @dataclass
@@ -111,7 +139,7 @@ def _image_entries(archive, o: ViewerOptions):
             continue
         if e.path.startswith(o.full_prefix):
             full[posixpath.basename(e.path)] = e.path
-        elif e.path.startswith(o.prefix):
+        elif o.is_image_path(e.path):
             it = e.get_item()
             if it.mimetype.startswith("image/"):
                 images[e.path] = it.mimetype
@@ -159,7 +187,7 @@ def rewrite_page(page: str, text: str, o: ViewerOptions, lookup) -> tuple[str, i
                 stack.append(_Open(name, m.start(), m.end(), a))
             continue
         asset = resolve_href(page, a.get("src", ""))
-        if not asset or not asset.startswith(o.prefix):
+        if not asset or not o.is_image_path(asset):
             continue
         if skip and any(skip & set(el.attrs.get("class", "").split()) for el in stack):
             continue
@@ -217,6 +245,7 @@ def graft_viewer(base, out, *, options: ViewerOptions | None = None, manifest=No
     pages_rx = re.compile(o.pages)
     p = CopyPass(base, out, manifest=manifest)
     a = p.archive
+    o = o.for_archive(a)
     images, full, size = _image_entries(a, o)
     state = _State()
 
@@ -324,7 +353,12 @@ def add_arguments(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("base", help="the ZIM to read")
     sp.add_argument("out", help="the ZIM to write")
     sp.add_argument("--manifest", help="where to write the manifest (default: OUT.manifest.json)")
-    sp.add_argument("--prefix", default="_assets_/", help="image paths start with this")
+    sp.add_argument("--prefix", action="append", default=None,
+                    help="image paths start with this (repeatable; default: _assets_/ for "
+                    "mwoffliner, every captured host for zimit). A value starting with - "
+                    "such as -/host/ can be given with or without =")
+    sp.add_argument("--exclude", help="regular expression of image paths to leave alone "
+                    "(default for zimit: ^_, the ZIM's own files)")
     sp.add_argument("--full-prefix", default="_assets_/full/",
                     help="where hydrate images --mode full put originals")
     sp.add_argument("--viewer-prefix", default="_viewer_/", help="where viewer pages go")
@@ -346,12 +380,13 @@ def add_arguments(sp: argparse.ArgumentParser) -> None:
 
 
 def run(args: argparse.Namespace) -> int:
-    for rx in (args.file_link, args.pages):
+    for rx in (args.file_link, args.pages, args.exclude or ""):
         try:
             re.compile(rx)
         except re.error as e:
             raise ZimRoseError(f"bad regular expression {rx!r}: {e}") from None
-    o = ViewerOptions(prefix=args.prefix, full_prefix=args.full_prefix,
+    o = ViewerOptions(prefix=tuple(args.prefix) if args.prefix else None,
+                      exclude=args.exclude, full_prefix=args.full_prefix,
                       viewer_prefix=args.viewer_prefix, file_link=args.file_link,
                       skip_classes=tuple(args.skip_class), min_width=args.min_width,
                       min_display_width=args.min_display_width,

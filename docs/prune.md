@@ -96,3 +96,48 @@ Read the comments in the file first. In particular, some sites keep content
 hidden until their consent-manager script runs: for those, copy the file
 with `--copy`, delete the consent-manager rule, and use your copy. Do not set
 `--blockMessage`, which would turn each blocked URL into an entry.
+
+## prune chrome
+
+```sh
+zimrose prune chrome BASE.zim OUT.zim --rules site-chrome.txt [--remove SELECTOR ...] \
+  [--style CSS ...] [--pages REGEX] [--exclude REGEX ...] [--no-hide] [--dry-run]
+```
+
+Strips the live site's chrome from a zimit capture, local copy or custom
+build: side and top navigation, the logo header, and the host's footer links
+(terms of service, privacy policy, support and status links). mwoffliner
+never captures these. The rules are site-specific and live in a file of your
+own, one per wiki or wiki host:
+
+```text
+# wiki.gg chrome
+remove  #mw-navigation, #mw-head, .wikigg-header
+remove  #footer-places, #footer-icons
+style   #content { margin-left: 0 !important; }
+```
+
+`remove` takes CSS selectors (type, `#id`, `.class`, attribute tests, the
+descendant and child combinators; no pseudo-classes) of elements to cut.
+`style` adds a rule that closes the gap the chrome leaves, such as the
+content column's margin, so no padding is left where it was. Lines starting
+with `#` are comments.
+
+Elements are cut from the page text; the rest of the page stays byte for
+byte. The removed selectors are also hidden with `display: none`, with the
+`style` rules, in a `<style id="zimrose-chrome">` in each page's head, so
+chrome a script adds back at runtime stays hidden (`--no-hide` leaves the
+hiding out). Running the command again replaces that element and cuts
+nothing more.
+
+Only chrome goes: a broken link in an article is the site's own and stays.
+The files the chrome used (a logo, a skin script) are not dropped on their
+own; check with `inspect find` and drop them with `prune entries`.
+`--dry-run` prints, per selector, how many elements and pages it matches,
+and lists the selectors that match nothing. A selector whose elements all
+sit inside chrome another selector cuts (`#top-bar` inside `#header`) is
+listed apart, as matching only inside removed chrome, both in the dry run
+and in a real run's log and manifest: it did match, so it is not a typo,
+and its `display: none` rule still hides the element if a script adds it
+back.
+

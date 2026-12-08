@@ -8,7 +8,12 @@ Commands that contact a wiki use this client, so the rules hold everywhere:
 * 429 and 5xx answers and timeouts back off, honouring ``Retry-After``, and
   the delay eases back after successes;
 * downloads go to a cache folder and are written atomically, so an
-  interrupted run resumes where it stopped.
+  interrupted run resumes where it stopped;
+* a download cut off mid-transfer keeps what arrived in ``<file>.part`` and
+  carries on from there with an HTTP ``Range`` request (or starts over when
+  the server ignores ranges). A cut-off that delivered bytes is not a sign of
+  overload, so it does not raise the delay, and each file starts from the
+  base delay rather than the back-off a previous file left behind.
 
 Nothing in here knows about any particular wiki: the API address is an
 argument.
@@ -16,6 +21,7 @@ argument.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import posixpath
@@ -28,7 +34,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from zimrose import __version__
-from zimrose.zimio import ZimRoseError
+from zimrose.zimio import ZimRoseError, strip_marker
 
 _CONTACT = re.compile(r"@|https?://|\bmailto:", re.I)
 
@@ -54,7 +60,7 @@ class WikiClient:
 
     def __init__(self, api_url: str, user_agent: str, *, delay: float = 1.0,
                  max_delay: float = 60.0, retries: int = 6, timeout: float = 60.0,
-                 sleep=time.sleep) -> None:
+                 sleep=time.sleep, log=None) -> None:
         if not re.match(r"https?://", api_url or ""):
             raise ZimRoseError(f"the API address must be an http(s) URL; got {api_url!r}")
         self.api_url = api_url
@@ -65,6 +71,8 @@ class WikiClient:
         self.retries = retries
         self.timeout = timeout
         self._sleep = sleep
+        self._log = log  # called with a line for each retry, so a slow wiki is visible
+        self.retried = 0
         self._last = 0.0
         self.requests = 0
 
@@ -98,13 +106,18 @@ class WikiClient:
                     raise ZimRoseError(f"HTTP {e.code} for {url}") from None
                 last_error = f"HTTP {e.code}"
                 retry_after = _retry_after(e.headers.get("Retry-After"))
-            except (urllib.error.URLError, TimeoutError, OSError) as e:
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as e:
+                # HTTPException covers IncompleteRead: a body cut off mid-transfer
                 self._last = time.monotonic()
                 last_error = str(e) or type(e).__name__
             if attempt == self.retries:
                 break
             self.delay = min(self.max_delay, max(self.delay, 0.5) * 2)
-            self._sleep(min(self.max_delay * 5, max(self.delay, retry_after or 0)))
+            wait = min(self.max_delay * 5, max(self.delay, retry_after or 0))
+            self.retried += 1
+            if self._log:
+                self._log(f"  {last_error}; retry {attempt + 1}/{self.retries} in {wait:.0f} s: {url}")
+            self._sleep(wait)
         raise ZimRoseError(f"giving up on {url} after {self.retries + 1} tries ({last_error})")
 
     def api(self, params: dict) -> dict:
@@ -149,16 +162,134 @@ class WikiClient:
         return out
 
     def download(self, url: str, dest: str | os.PathLike, *, expect_size: int | None = None) -> Path:
-        """Fetch ``url`` into ``dest`` atomically. An existing file is kept."""
+        """Fetch ``url`` into ``dest`` atomically. An existing file is kept.
+
+        The body streams into ``dest`` + ``.part``. When the transfer is cut
+        off, the next try asks for the rest with ``Range: bytes=N-``; a server
+        that answers 200 instead sends the whole file again. Tries that add
+        no bytes back off as :meth:`get` does and count towards ``retries``;
+        a try that added bytes resumes after the normal delay.
+        """
         dest = Path(dest)
-        if dest.exists() and (expect_size is None or dest.stat().st_size == expect_size):
+        if is_cached(dest, expect_size):
             return dest
         dest.parent.mkdir(parents=True, exist_ok=True)
-        data = self.get(url)
-        part = dest.with_name(dest.name + ".part")
-        part.write_bytes(data)
-        os.replace(part, dest)
-        return dest
+        part = part_path(dest)
+        self.delay = self.base_delay  # back-off is per file: one bad file does not slow the rest
+        stalls = 0
+        last_error = "no attempt"
+        while True:
+            self._wait()
+            have = part.stat().st_size if part.exists() else 0
+            if expect_size is not None and have > expect_size:
+                part.unlink()
+                have = 0
+            if have and have == expect_size:
+                os.replace(part, dest)
+                return dest
+            headers = {"User-Agent": self.user_agent, "Accept-Encoding": "identity"}
+            if have:
+                headers["Range"] = f"bytes={have}-"
+            req = urllib.request.Request(url, headers=headers)
+            retry_after = None
+            gained = 0
+            try:
+                self.requests += 1
+                with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                    total = None
+                    if have and r.status == 206:
+                        start, total = _content_range(r.headers.get("Content-Range"))
+                        if start != have:
+                            raise OSError(f"the server sent bytes from {start}, not {have}")
+                        mode = "ab"
+                    else:  # the whole file, from the start
+                        have, mode = 0, "wb"
+                        length = r.headers.get("Content-Length")
+                        total = int(length) if length and length.isdigit() else None
+                    with open(part, mode) as f:
+                        while True:
+                            chunk = r.read(1 << 16)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            gained += len(chunk)
+                self._last = time.monotonic()
+                size = have + gained
+                if total is not None and size < total:
+                    raise OSError(f"cut off at {size} of {total} bytes")
+                os.replace(part, dest)
+                self.delay = max(self.base_delay, self.delay / 1.5)
+                return dest
+            except urllib.error.HTTPError as e:
+                self._last = time.monotonic()
+                if e.code == 416 and have:
+                    # the range is past the end: the .part is stale, start over
+                    part.unlink(missing_ok=True)
+                    last_error = "HTTP 416"
+                elif e.code != 429 and e.code < 500:
+                    raise ZimRoseError(f"HTTP {e.code} for {url}") from None
+                else:
+                    last_error = f"HTTP {e.code}"
+                    retry_after = _retry_after(e.headers.get("Retry-After"))
+            except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as e:
+                self._last = time.monotonic()
+                last_error = str(e) or type(e).__name__
+            self.retried += 1
+            if gained:
+                # progress: carry on from where it stopped, at the normal pace
+                stalls = 0
+                if self._log:
+                    self._log(f"  {last_error}; resuming at {have + gained} bytes: {url}")
+                continue
+            stalls += 1
+            if stalls > self.retries:
+                break
+            self.delay = min(self.max_delay, max(self.delay, 0.5) * 2)
+            wait = min(self.max_delay * 5, max(self.delay, retry_after or 0))
+            if self._log:
+                self._log(f"  {last_error}; retry {stalls}/{self.retries} in {wait:.0f} s: {url}")
+            self._sleep(wait)
+        raise ZimRoseError(f"giving up on {url} after {self.retries + 1} tries without progress "
+                           f"({last_error})")
+
+
+def part_path(dest: str | os.PathLike) -> Path:
+    """Where :meth:`WikiClient.download` keeps a file while it arrives."""
+    dest = Path(dest)
+    return dest.with_name(dest.name + ".part")
+
+
+def is_cached(dest: str | os.PathLike, expect_size: int | None = None) -> bool:
+    """Whether ``dest`` is already downloaded: it exists and, when a size is
+    known, has that size. :meth:`WikiClient.download` skips exactly these."""
+    try:
+        size = Path(dest).stat().st_size
+    except OSError:
+        return False
+    return expect_size is None or size == expect_size
+
+
+def pending_bytes(dest: str | os.PathLike, size: int | None,
+                  expect_size: int | None = None) -> int:
+    """About how many bytes fetching ``dest`` still costs: 0 when cached,
+    otherwise ``size`` less what a cut-off left in its ``.part`` file.
+    Use it for ``--max-mb`` budgets, so files already in the cache do not count."""
+    if is_cached(dest, expect_size):
+        return 0
+    size = size or 0
+    try:
+        have = part_path(dest).stat().st_size
+    except OSError:
+        have = 0
+    return size - have if 0 < have < size else size
+
+
+def _content_range(value: str | None) -> tuple[int | None, int | None]:
+    """``(first byte, total)`` from ``Content-Range: bytes a-b/total``."""
+    m = re.fullmatch(r"\s*bytes\s+(\d+)-\d+/(\d+|\*)\s*", value or "")
+    if not m:
+        return None, None
+    return int(m.group(1)), (int(m.group(2)) if m.group(2) != "*" else None)
 
 
 def _retry_after(value: str | None) -> float | None:
@@ -173,6 +304,18 @@ _THUMB_PREFIX = re.compile(r"^\d+px-")
 _RENDERED = re.compile(r"(?i)(\.(?:svg|pdf|djvu|tiff?|webm|ogv|mp4|xcf))\.(?:png|jpe?g|webp)$")
 
 
+_HASHED = re.compile(r"/([0-9a-f])/\1[0-9a-f]/([^/]+)(?=/|$)")
+
+
+def _captured_url_path(path: str) -> str | None:
+    """A zimit entry path without marker and query, or None for other ZIM paths."""
+    p = strip_marker(path)
+    first = p.split("/", 1)[0]
+    if p.startswith("_") or "." not in first or "/" not in p:
+        return None
+    return p.split("?", 1)[0]
+
+
 def file_name_candidates(asset_path: str) -> list[str]:
     """Likely wiki file names for an image stored at ``asset_path`` in a ZIM.
 
@@ -180,8 +323,14 @@ def file_name_candidates(asset_path: str) -> list[str]:
     still be percent-encoded, may keep a thumbnail prefix such as ``220px-``,
     and a rendered SVG or PDF page carries an extra raster extension
     (``Map.svg.png``). The first candidate is the most likely.
+
+    A zimit capture stores an image at its URL's path (``host/images/...``,
+    perhaps after the ``-/`` replay marker). The query is ignored, and the
+    file name is taken from MediaWiki's hashed folders where the URL has them:
+    ``images/thumb/a/ab/Rose.jpg/220px-Rose.jpg`` and Fandom's
+    ``images/a/ab/Rose.jpg/revision/latest/scale-to-width-down/220`` both
+    give ``Rose.jpg``.
     """
-    base = posixpath.basename(asset_path)
     out: list[str] = []
 
     def push(n: str) -> None:
@@ -189,6 +338,15 @@ def file_name_candidates(asset_path: str) -> list[str]:
         if n and n not in out:
             out.append(n)
 
+    url = _captured_url_path(asset_path)
+    if url is not None:
+        m = _HASHED.search(url)
+        if m:
+            push(urllib.parse.unquote(m.group(2)))
+            if "/revision/" in url[m.end():]:
+                return out  # Fandom: the rest is a scaling recipe, not a name
+        asset_path = url
+    base = posixpath.basename(asset_path)
     name = urllib.parse.unquote(base)
     push(name)
     for n in list(out):
@@ -204,3 +362,22 @@ def file_name_candidates(asset_path: str) -> list[str]:
     if base != name:
         push(base)
     return out
+
+
+def cap_downloads(items: Iterable[tuple[str, int]], limit: int | None) -> tuple[list[str], list[str]]:
+    """Split ``(key, bytes)`` downloads into those that fit ``limit`` and the rest.
+
+    Items are taken in the order given; one that would go over the limit is
+    left out and later, smaller ones may still fit. ``None`` means no limit.
+    Pass bytes still to fetch (:func:`pending_bytes`), so cached files cost
+    nothing and a rerun with the same limit fetches the next batch.
+    """
+    take, over = [], []
+    used = 0
+    for key, size in items:
+        if limit is None or used + size <= limit:
+            take.append(key)
+            used += size
+        else:
+            over.append(key)
+    return take, over

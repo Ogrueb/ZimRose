@@ -34,6 +34,10 @@ the base had a full-text index, in the base's language.
 `main_path`, `read`, `metadata`, `language`, `relative_href`,
 `resolve_href`, `Manifest` and `ZimRoseError`.
 
+A pass that adds content can call `p.mark_hydrated(pictures=..., videos=...)`
+to record it the way the hydrate commands do: ZimRose appended to `Scraper`,
+and `_pictures:no` or `_videos:no` in `Tags` turned to yes.
+
 On Windows a write expected to exceed 2 GiB is refused, because libzim
 writes such files corrupt there; run the Docker image instead.
 (`ZIMROSE_ALLOW_LARGE_WINDOWS_WRITE=1` lifts the guard, for testing a
@@ -73,4 +77,8 @@ captured path after the replay marker. Both are also available as
 
 For zimit ZIMs, `zimrose.zimio.zimit_marker(archive)` tells which layout a
 ZIM uses (`"-/"` or `""`) and `strip_marker(path)` gives a path that starts
-with the host.
+with the host. `is_zimit(archive)` tells a zimit capture from other ZIMs,
+and `image_scope(archive)` gives where its article images live, as a path
+prefix and an exclude pattern. `build_zimit_wiki_zim(path)` in
+`zimrose.testing` writes a zimit capture of a small wiki with images on two
+hosts, for testing image commands.

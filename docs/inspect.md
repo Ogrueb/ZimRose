@@ -19,7 +19,8 @@ tools with the keys `added`, `replaced`, `removed`, `redirected`,
 ## inspect links
 
 ```sh
-zimrose inspect links ZIM [--ignore known.tsv] [--report unresolved.tsv]
+zimrose inspect links ZIM [--ignore known.tsv] [--report unresolved.tsv] \
+  [--skip-viewer] [--exclude EXPR ...] [--jobs N] [--progress SECONDS | --quiet]
 ```
 
 Every internal reference in every HTML page (`href`, `src`, `poster`,
@@ -27,6 +28,17 @@ Every internal reference in every HTML page (`href`, `src`, `poster`,
 elements) and in every stylesheet must resolve to an entry. Links that are
 broken on the live site stay broken in an archive; list them in `--ignore`
 (`page<TAB>reference`, or a bare reference) to accept them.
+
+On a large ZIM this is the slowest inspect command, so it reads the pages in
+`--jobs` worker processes (default: the CPU count, at most 8), looks
+references up in a list of every entry path made in its first pass rather
+than in the ZIM, and prints a progress line with an estimate of the time left
+to stderr every 15 seconds (`--progress` to change, `--quiet` for none).
+`--skip-viewer` leaves out the viewer pages `graft viewer` added (one per
+image, all made from the same template; give a prefix if you set
+`--viewer-prefix` there), and `--exclude` any other pages. Links to the left-out
+pages from the pages that are checked must still resolve, and the summary
+counts the pages left out.
 
 ## inspect leaks
 
@@ -39,11 +51,36 @@ Searches every path, title, redirect target, metadata value and text entry
 for private IP addresses, local host names, URLs to dotless hosts,
 filesystem paths, and the names you give. With `--live-host`, canonical
 links must point to the live site; with `--db-name`, MediaWiki configuration
-in the scripts must carry that database name. The Scraper metadata must be
+in the scripts must carry that database name, and without it, configuration
+holding MediaWiki's installer default `my_wiki` is reported (pass
+`--db-name my_wiki` if the live wiki really uses it). The Scraper metadata must be
 tool names with versions only. Paths that drawing programs record inside SVG
 files (`sodipodi:` and `inkscape:` attributes) come from the source wiki and
-are not reported. Reviewed false positives go in `--ignore` as
-`rule<TAB>exact match`.
+are not reported.
+
+Reviewed false positives go in `--ignore`: one per line, the rule name as
+the report shows it in brackets (not the entry path), a TAB, then the exact
+matched text as the report quotes it (without the quotes, and with single
+backslashes where the report doubles them). Blank lines and `#` comments are
+skipped; a line without a TAB, with an unknown rule or with nothing after
+the TAB stops the command with its line number. For example, with `→` for
+the TAB:
+
+```
+# reviewed 2026-12-08: wiki content, also on the live site
+private-ip→192.168.1.1
+fs-path→C:\Program
+bare-host→http://http
+```
+
+The rules are `private-ip`, `local-host`, `bare-host`, `fs-path`,
+`local-name`, `canonical-host`, `scraper-nonneutral` and `db-name`. Typos
+on the live wiki show up too: a link written `http://http://www.youtube.com/…`
+is a `bare-host` match on `http://http`. It is the wiki's own content, so it
+stays as it is and goes in the ignore file (the last line above).
+
+For a ZIM built from a local copy of a wiki,
+`zimrose brace local-names` fixes what this finds (see [brace](brace.md)).
 
 ## inspect info
 
@@ -52,7 +89,58 @@ zimrose inspect info ZIM [--json] [--quick]
 ```
 
 Metadata, entry and article counts, main page, indexes, checksum,
-illustrations, and counts by mimetype and top-level folder.
+illustrations, and counts by mimetype and top-level folder. The counts need a
+pass over every entry, which on a large ZIM prints progress lines to stderr
+(`--quiet` for none); `--quick` skips it.
+
+## inspect metadata
+
+```sh
+zimrose inspect metadata ZIM [--rules openzim] [--rules my-rules.yaml] [--json]
+```
+
+Checks the metadata against rules. With no `--rules`, the bundled openZIM
+conventions run: the mandatory keys and illustration, Description of at most
+80 characters, LongDescription of at most 4000 that does not repeat it, Date
+as YYYY-MM-DD, Language as ISO 639-3 codes, and a Title of at most 30
+characters (a warning). `--rules` is repeatable, so a project's own file can
+run alongside them.
+
+A rules file is YAML. Each key names a metadata key and its checks:
+
+```yaml
+required: [Title, Name, Description, Language, Date, Creator, Publisher, Source]
+Name:         {pattern: '^[a-z0-9]+_[a-z]{2}$'}
+Description:  {max: 80, forbid: [offline]}
+Publisher:    {equals: openZIM}
+Flavour:      {empty: true}
+Source:       {pattern: '^https://'}
+any_key:      {forbid: [devbox, mylaptop]}
+Tags:         {match_content: true}
+illustration: {reject_placeholder: true}
+filename:     '{Title}_en_{date}.zim'
+```
+
+| Check | Passes when |
+|---|---|
+| `required` | each key listed is present and not empty (`illustration` names the 48x48 illustration) |
+| `pattern` | the value contains a match for the regular expression |
+| `max`, `min` | the value's length in characters is within the limit (combining marks not counted) |
+| `forbid` | none of the words appears, as a whole word, in any case |
+| `equals`, `one_of` | the value is exactly the one given, or one of the list |
+| `empty` | `true`: the key is absent or empty; `false`: it has a value |
+| `differs_from` | the value does not repeat the named key's value |
+| `match_content` | (Tags) `_pictures:no` and `_videos:no` hold only when the ZIM has no image or video entries, and the other way round. Entries under `_mw_/`, `_res_/` and `_zim_static/` are not counted; a mapping can set `ignore`, `min_pictures` and `min_videos` |
+| `warn: true` | (with any of the above) a breach is reported but does not fail |
+
+`any_key` applies its checks to every metadata value. `illustration` takes
+`valid` (a 48x48 PNG) and `reject_placeholder`: fully transparent, a single
+colour, or a MediaWiki default logo, matched by image fingerprint, also when
+scaled or padded. `filename` is a template for the ZIM's own file name:
+`{Key}` is that metadata value, where a space may be written as a space, `_`,
+`-` or nothing, and `{date}` is the Date as YYYY-MM-DD or YYYY-MM. An unknown
+check or a value of the wrong type is an error, so a typo does not pass
+silently. Exit status 0 when nothing fails, 1 otherwise.
 
 ## inspect find
 
@@ -95,6 +183,24 @@ in the ZIM. `zimrose hydrate images` can bring the originals in.
   its frames: proof of the cause in a handful of requests.
 - `frames` counts the frames of local files.
 
+## inspect facsimile
+
+```sh
+zimrose inspect facsimile ZIM [--rules site-chrome.txt] [--remove SELECTOR ...] \
+  [--live-host wiki.example.org] [--wiki-name NAME] [--unknown-licence] \
+  [--pages REGEX [--non-front]] [--all-hosts] [--exclude REGEX ...] [--json]
+```
+
+Checks a build that did not come from mwoffliner against what mwoffliner
+would have captured. Every article (chosen as `graft footer` chooses them:
+the front articles that are HTML, in a zimit capture only those on the main
+page's host; or `--pages`) must have the "is issued from" footer (`footer`), and the footer
+must state a licence (`footer-licence`; "an unknown license" passes only
+with `--unknown-licence`). With `--live-host`, the footer must link to that
+host (`footer-host`); with `--wiki-name`, its link text must be that name
+(`footer-name`). With chrome rules, no HTML page may still have an element
+they match (`chrome`).
+
 ## inspect render
 
 ```sh
@@ -132,7 +238,16 @@ such as a URL) or `--ignore-file`.
 
 It needs Playwright and a Chromium: `pip install "zimrose[render]"` and
 `playwright install chromium`, `--chromium PATH` (or `ZIMROSE_CHROMIUM`) for a
-browser already installed, or the `-render` image:
+browser already installed, or the `-render` image.
+
+On native Windows, two things tripped up the first runs. A newer pip
+Playwright can want a newer browser build than the one `playwright install`
+put there earlier; it says so, and `playwright install chromium` again fixes
+it. And when a full `chrome.exe` will not start (as happened from a
+sandboxed session), point `--chromium` at Playwright's headless shell, which
+`playwright install chromium` installs beside it: `chrome-headless-shell.exe`
+(`headless_shell.exe` in older builds) in a folder under
+`%LOCALAPPDATA%\ms-playwright\chromium_headless_shell-<build>\`.
 
 ```sh
 docker run --rm -v "$PWD":/w ghcr.io/ogrueb/zimrose:latest-render \

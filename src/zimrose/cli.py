@@ -31,7 +31,9 @@ VERBS: dict[str, tuple[str, list[Planned]]] = {
         "add content the source has but the scraper left out",
         [
             Planned("images", "fetch larger originals of thumbnailed images", "0.1", "zimrose.hydrate.images"),
-            Planned("warc-images", "add images recovered from WARC files", "0.2", "zimrose.hydrate.warc_images"),
+            Planned("warc", "add files of any type recovered from WARC files", "0.4", "zimrose.hydrate.warc"),
+            Planned("warc-images", "add images recovered from WARC files (warc limited to images)", "0.2", "zimrose.hydrate.warc_images"),
+            Planned("media", "put audio and video players back and fetch linked media files", "0.4", "zimrose.hydrate.media"),
         ],
     ),
     "graft": (
@@ -40,6 +42,7 @@ VERBS: dict[str, tuple[str, list[Planned]]] = {
             Planned("viewer", "add the full-size image viewer page and link images to it", "0.1", "zimrose.graft.viewer"),
             Planned("widgets", "add offline collapsibles, infobox tabs and sortable tables", "0.2", "zimrose.graft.widgets"),
             Planned("tooltips", "replace native hover titles with script tooltips", "0.2", "zimrose.graft.tooltips"),
+            Planned("footer", "add mwoffliner's per-article footer to a non-mwoffliner build", "0.4", "zimrose.graft.footer"),
             Planned("next-shim", "let a captured Next.js site run offline", "experimental"),
             Planned("zimit-pages", "join zimit-captured pages onto an mwoffliner ZIM", "experimental"),
         ],
@@ -50,6 +53,7 @@ VERBS: dict[str, tuple[str, list[Planned]]] = {
             Planned("png", "recompress still PNGs losslessly with oxipng", "0.2", "zimrose.prune.png"),
             Planned("entries", "drop entries matching given paths, patterns or hosts", "0.2", "zimrose.prune.entries"),
             Planned("warc", "drop unwanted records from a WARC", "0.2", "zimrose.prune.warc"),
+            Planned("chrome", "strip site navigation, header and service footer by selector", "0.4", "zimrose.prune.chrome"),
             Planned("rules", "print the path of the bundled zimit block rules", "0.2", "zimrose.prune.rules"),
         ],
     ),
@@ -58,6 +62,7 @@ VERBS: dict[str, tuple[str, list[Planned]]] = {
         [
             Planned("main-page", "move a zimit main page off a query-string path", "0.2", "zimrose.brace.main_page"),
             Planned("metadata", "set or correct metadata values and the illustration", "0.1", "zimrose.brace.metadata"),
+            Planned("local-names", "replace a local wiki copy's host and names with the live wiki's", "0.4", "zimrose.brace.local_names"),
         ],
     ),
     "inspect": (
@@ -67,8 +72,10 @@ VERBS: dict[str, tuple[str, list[Planned]]] = {
             Planned("links", "check that every internal reference resolves", "0.1", "zimrose.inspect.links"),
             Planned("leaks", "search for local hosts, private IPs, paths and given names", "0.1", "zimrose.inspect.leaks"),
             Planned("info", "show metadata and counts", "0.1", "zimrose.inspect.info"),
+            Planned("metadata", "check metadata against openZIM conventions or your own rules", "0.4", "zimrose.inspect.metadata"),
             Planned("find", "search entries, and which pages use an image", "0.1", "zimrose.inspect.find"),
             Planned("gifs", "predict and confirm flattened animated GIFs", "0.2", "zimrose.inspect.gifs"),
+            Planned("facsimile", "check every article has the footer and no chrome is left", "0.4", "zimrose.inspect.facsimile"),
             Planned("render", "load pages in headless Chromium with the network blocked", "0.3", "zimrose.inspect.render"),
         ],
     ),
@@ -140,9 +147,26 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def join_dash_values(argv: list[str]) -> list[str]:
+    """``--prefix -/host/`` as ``--prefix=-/host/``.
+
+    argparse reads a value that starts with ``-`` as an option of its own.
+    zimit paths start with ``-/``, which no option does, so such a value is
+    joined to the long option before it.
+    """
+    out: list[str] = []
+    for tok in argv:
+        if (tok.startswith("-/") and out and out[-1].startswith("--")
+                and "=" not in out[-1] and out[-1] != "--"):
+            out[-1] = f"{out[-1]}={tok}"
+        else:
+            out.append(tok)
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(join_dash_values(sys.argv[1:] if argv is None else list(argv)))
     if not getattr(args, "func", None):
         parser.print_help()
         return 1
